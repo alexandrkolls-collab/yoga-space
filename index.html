@@ -159,7 +159,6 @@
 
       const [activeTab, setActiveTab] = useState('client');
       const [adminTab, setAdminTab] = useState('groups');
-      const [scheduleGroupTab, setScheduleGroupTab] = useState('evening');
 
       const [bookingModal, setBookingModal] = useState(null);
       const [rescheduleModal, setRescheduleModal] = useState(null);
@@ -775,34 +774,13 @@
                 <div className="space-y-4">
                   <h2 className="text-center font-serif-title text-2xl font-bold text-stone-900 mb-2">Розклад та Запис</h2>
 
-                  {/* ПЕРЕМИКАЧ ВЕЧІР / РАНОК - яскраво виділений, перед списком занять */}
-                  <div className="grid grid-cols-2 gap-2.5 p-1.5 bg-stone-200/70 rounded-2xl">
-                    <button
-                      onClick={() => setScheduleGroupTab('evening')}
-                      className={`py-3.5 rounded-xl text-xs font-extrabold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
-                        scheduleGroupTab === 'evening'
-                          ? 'bg-indigo-950 text-white shadow-lg shadow-indigo-950/30 scale-[1.02]'
-                          : 'bg-white/70 text-indigo-950/50 hover:bg-white'
-                      }`}
-                    >
-                      <span className="text-base">🌙</span> Вечірні
-                    </button>
-                    <button
-                      onClick={() => setScheduleGroupTab('morning')}
-                      className={`py-3.5 rounded-xl text-xs font-extrabold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
-                        scheduleGroupTab === 'morning'
-                          ? 'bg-amber-500 text-white shadow-lg shadow-amber-500/40 scale-[1.02]'
-                          : 'bg-white/70 text-amber-700/60 hover:bg-white'
-                      }`}
-                    >
-                      <span className="text-base">☀️</span> Ранкові
-                    </button>
+                  {/* ЛЕГЕНДА КОЛЬОРІВ: вечір / ранок */}
+                  <div className="flex justify-center gap-2 text-[10px] font-extrabold uppercase tracking-wider">
+                    <span className="px-3 py-1.5 rounded-full bg-indigo-950 text-white">🌙 Вечірні</span>
+                    <span className="px-3 py-1.5 rounded-full bg-amber-500 text-white">☀️ Ранкові</span>
                   </div>
-                  <p className="text-center text-[10px] font-bold text-stone-400 -mt-2">
-                    {scheduleGroupTab === 'evening' ? 'Понеділок, П\'ятниця о 20:20' : 'Субота о 10:00'}
-                  </p>
 
-                  {trainings.filter(t => t.groupKey === scheduleGroupTab).map(t => {
+                  {trainings.map(t => {
                     const bookedCount = getBookedCount(t.id);
                     const freeSlots = t.maxCapacity - bookedCount;
                     const isFull = freeSlots <= 0;
