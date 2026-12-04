@@ -42,7 +42,7 @@
   <div id="root" class="relative z-10"></div>
 
   <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
     const ADMIN_PIN = '172528';
     const TELEGRAM_BOT_TOKEN = '8681415848:AAE4GQINEMMcU5usUAItyxfz766iROh4vcE';
@@ -54,6 +54,22 @@
     const isSupabaseConfigured = !!supabase && !SUPABASE_URL.includes('YOUR_SUPABASE_PROJECT');
 
     const DAY_NAMES = { 0: 'Неділя', 1: 'Понеділок', 2: 'Вівторок', 3: 'Середа', 4: 'Четвер', 5: "П'ятниця", 6: 'Субота' };
+    const DAY_SHORT = { 0: 'Нд', 1: 'Пн', 2: 'Вт', 3: 'Ср', 4: 'Чт', 5: 'Пт', 6: 'Сб' };
+    const MONTH_NAMES = ['Січень', 'Лютий', 'Березень', 'Квітень', 'Травень', 'Червень', 'Липень', 'Серпень', 'Вересень', 'Жовтень', 'Листопад', 'Грудень'];
+
+    // Ціни
+    const TRIAL_PRICE = 150;
+    const REGULAR_PRICE = 200;
+    const SUBSCRIPTION_PLANS = [
+      { size: 8, price: 1400 },
+      { size: 12, price: 2000 }
+    ];
+
+    // Ключі локального сховища (резервний режим без Supabase)
+    const BOOKINGS_KEY = 'yoga_baryshivka_db_bookings';
+    const CLIENTS_KEY = 'yoga_baryshivka_db_clients';
+    const PURCHASES_KEY = 'yoga_baryshivka_db_purchases';
+    const CLIENT_SESSION_KEY = 'yoga_client_session';
 
     // Групи занять: вечірня (Пн, Пт о 20:20) та ранкова (Сб о 10:00)
     const GROUPS = [
@@ -61,53 +77,46 @@
       { key: 'morning', label: 'Ранкова', days: [6], hour: 10, minute: 0, startDate: null }
     ];
 
+    const toIsoDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    const groupTime = (key) => {
+      const g = GROUPS.find(x => x.key === key);
+      return g ? `${String(g.hour).padStart(2, '0')}:${String(g.minute).padStart(2, '0')}` : '';
+    };
+
+    // Усі заняття від сьогодні до кінця НАСТУПНОГО місяця (для календаря на місяць)
     const getUpcomingTrainings = () => {
       const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const todayIso = toIsoDate(today);
+      const end = new Date(now.getFullYear(), now.getMonth() + 2, 0);
       const trainings = [];
 
-      GROUPS.forEach(group => {
-        group.days.forEach(targetDay => {
-          let date = new Date(now);
-          const day = date.getDay();
+      for (let d = new Date(today); d <= end; d.setDate(d.getDate() + 1)) {
+        GROUPS.forEach(group => {
+          if (!group.days.includes(d.getDay())) return;
+          if (group.startDate && d < group.startDate) return;
 
-          let diff = targetDay - day;
-          if (diff < 0) diff += 7;
+          // Сьогоднішнє заняття, яке вже почалось, не показуємо
+          const iso = toIsoDate(d);
+          if (iso === todayIso && (now.getHours() > group.hour || (now.getHours() === group.hour && now.getMinutes() >= group.minute))) return;
 
-          if (diff === 0) {
-            if (now.getHours() > group.hour || (now.getHours() === group.hour && now.getMinutes() >= group.minute)) {
-              diff += 7;
-            }
-          }
-
-          date.setDate(date.getDate() + diff);
-          date.setHours(0, 0, 0, 0);
-
-          // Якщо в групи є дата старту - зсуваємо на тижні вперед
-          if (group.startDate) {
-            while (date < group.startDate) {
-              date.setDate(date.getDate() + 7);
-            }
-          }
-
-          const dayName = DAY_NAMES[targetDay];
-          const formattedDate = date.toLocaleDateString('uk-UA', { day: 'numeric', month: 'long' });
-          const timeStr = `${String(group.hour).padStart(2, '0')}:${String(group.minute).padStart(2, '0')}`;
-          const id = `t_${group.key}_${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-
+          const fullDate = new Date(d);
           trainings.push({
-            id: id,
-            day: dayName,
-            date: formattedDate,
-            fullDate: date,
-            time: timeStr,
+            id: `t_${group.key}_${iso}`,
+            iso: iso,
+            day: DAY_NAMES[fullDate.getDay()],
+            date: fullDate.toLocaleDateString('uk-UA', { day: 'numeric', month: 'long' }),
+            fullDate: fullDate,
+            time: groupTime(group.key),
             maxCapacity: 10,
             groupKey: group.key,
             groupLabel: group.label
           });
         });
-      });
+      }
 
-      return trainings.sort((a, b) => a.fullDate - b.fullDate);
+      return trainings.sort((a, b) => a.fullDate - b.fullDate || a.time.localeCompare(b.time));
     };
 
     const normalizeContact = (str) => {
@@ -152,6 +161,76 @@
       }
     };
 
+    const escapeHtml = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    // 1 заняття, 2-4 заняття, 5+ занять
+    const pluralLessons = (n) => {
+      const m10 = n % 10, m100 = n % 100;
+      return (m10 >= 1 && m10 <= 4 && !(m100 >= 11 && m100 <= 14)) ? 'заняття' : 'занять';
+    };
+
+    // Ключ телефону (9 цифр) -> зручний вигляд 0XXXXXXXXX
+    const formatPhoneKey = (k) => (k && k.length === 9 ? '0' + k : (k || ''));
+
+    const lsRead = (key) => {
+      try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) { return []; }
+    };
+    const lsWrite = (key, value) => {
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
+    };
+
+    // Та сама людина? (за телефоном без коду країни або за Instagram)
+    const isSamePerson = (a, b) => {
+      const pa = normalizePhoneKey(a.phone), pb = normalizePhoneKey(b.phone);
+      if (pa && pb && pa === pb) return true;
+      const ia = normalizeContact(a.instagram), ib = normalizeContact(b.instagram);
+      return !!(ia && ib && ia === ib);
+    };
+
+    // План запису: спочатку заняття покриває абонемент, далі - пробне (одне) та повні
+    const buildBookingPlan = (sessions, { subRemaining, useSub, trial }) => {
+      const subCount = useSub ? Math.min(subRemaining, sessions.length) : 0;
+      let trialUsed = false;
+      return sessions.map((training, i) => {
+        if (i < subCount) return { training, type: 'subscription', price: 0 };
+        if (trial && !trialUsed) {
+          trialUsed = true;
+          return { training, type: 'trial', price: TRIAL_PRICE };
+        }
+        return { training, type: 'regular', price: REGULAR_PRICE };
+      });
+    };
+
+    // Наочний лічильник занять: заповнені кружечки = залишилось, порожні = використано
+    function SubscriptionMeter({ total, remaining, dark }) {
+      const t = Math.max(0, parseInt(total) || 0);
+      const r = Math.max(0, Math.min(parseInt(remaining) || 0, t));
+      if (t === 0) return null;
+
+      if (t > 20) {
+        return (
+          <div className={`w-full h-2.5 rounded-full overflow-hidden ${dark ? 'bg-stone-700' : 'bg-stone-200'}`}>
+            <div className={`h-full rounded-full ${dark ? 'bg-amber-400' : 'bg-emerald-600'}`} style={{ width: `${Math.round((r / t) * 100)}%` }}></div>
+          </div>
+        );
+      }
+
+      return (
+        <div className="flex flex-wrap gap-1.5">
+          {Array.from({ length: t }).map((_, i) => (
+            <span
+              key={i}
+              className={`w-4 h-4 rounded-full border-2 ${
+                i < r
+                  ? (dark ? 'bg-amber-400 border-amber-400' : 'bg-emerald-600 border-emerald-600')
+                  : (dark ? 'border-stone-600' : 'border-stone-300')
+              }`}
+            ></span>
+          ))}
+        </div>
+      );
+    }
+
     function App() {
       const [bookings, setBookings] = useState([]);
       const [allBookings, setAllBookings] = useState([]);
@@ -173,6 +252,26 @@
       const [contactError, setContactError] = useState(false);
       const [userSearchQuery, setUserSearchQuery] = useState('');
       const [useSubscription, setUseSubscription] = useState(false);
+      const [useTrial, setUseTrial] = useState(false);
+
+      // --- Запис на кілька занять (календар) ---
+      const [selectedIds, setSelectedIds] = useState([]);
+      const [calendarMonth, setCalendarMonth] = useState(() => {
+        const n = new Date();
+        return new Date(n.getFullYear(), n.getMonth(), 1);
+      });
+      const [bookingError, setBookingError] = useState('');
+      const [bookingBusy, setBookingBusy] = useState(false);
+
+      // --- Придбання абонементів ---
+      const [myPurchases, setMyPurchases] = useState([]);
+      const [allPurchases, setAllPurchases] = useState([]);
+      const [accountBusy, setAccountBusy] = useState(false);
+      const [adminExpanded, setAdminExpanded] = useState({});
+
+      // Актуальні значення для обробників realtime (замикання в useEffect([]) бачили б старі)
+      const clientAuthRef = useRef(null);
+      const isAdminRef = useRef(false);
 
       // --- Особистий кабінет клієнта ---
       const [clientAuth, setClientAuth] = useState(null);
@@ -183,31 +282,80 @@
 
       // --- Клієнти (адмінка) ---
       const [clients, setClients] = useState([]);
-      const [newClientForm, setNewClientForm] = useState({ name: '', phone: '', subscription_total: '' });
+      const [newClientForm, setNewClientForm] = useState({ name: '', phone: '', plan: String(SUBSCRIPTION_PLANS[0].size), custom: '' });
+
+      clientAuthRef.current = clientAuth;
+      isAdminRef.current = isAdminLoggedIn;
 
       useEffect(() => {
         setTrainings(getUpcomingTrainings());
         fetchBookings();
+        restoreClientSession();
 
+        // Оновлюємо дані, коли користувач повертається на вкладку (місця, абонемент)
+        const onFocus = () => {
+          setTrainings(getUpcomingTrainings());
+          fetchBookings();
+          refreshClient();
+          fetchMyPurchases();
+        };
+        window.addEventListener('focus', onFocus);
+
+        // Окремий канал на кожну таблицю: якщо одна не підключена до realtime, інші працюють
+        const channels = [];
         if (supabase) {
-          const channel = supabase
-            .channel('public:bookings')
-            .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, () => {
-              fetchBookings();
-              if (isAdminLoggedIn) fetchAllBookings();
-            })
-            .subscribe();
-
-          return () => supabase.removeChannel(channel);
+          channels.push(
+            supabase.channel('live:bookings')
+              .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, () => {
+                fetchBookings();
+                if (isAdminRef.current) fetchAllBookings();
+              })
+              .subscribe(),
+            supabase.channel('live:clients')
+              .on('postgres_changes', { event: '*', schema: 'public', table: 'clients' }, () => {
+                refreshClient();
+                if (isAdminRef.current) fetchClients();
+              })
+              .subscribe(),
+            supabase.channel('live:purchases')
+              .on('postgres_changes', { event: '*', schema: 'public', table: 'subscription_purchases' }, () => {
+                fetchMyPurchases();
+                if (isAdminRef.current) fetchAllPurchases();
+              })
+              .subscribe()
+          );
         }
+
+        return () => {
+          window.removeEventListener('focus', onFocus);
+          channels.forEach(ch => supabase.removeChannel(ch));
+        };
       }, []);
 
       useEffect(() => {
         if (isAdminLoggedIn) {
           fetchAllBookings();
           fetchClients();
+          fetchAllPurchases();
         }
       }, [isAdminLoggedIn]);
+
+      // Запам'ятовуємо вхід клієнта в цьому браузері (лише id картки, без пароля)
+      useEffect(() => {
+        if (clientAuth) {
+          try { localStorage.setItem(CLIENT_SESSION_KEY, clientAuth.id); } catch (e) { /* ignore */ }
+          fetchMyPurchases();
+        } else {
+          setMyPurchases([]);
+        }
+      }, [clientAuth && clientAuth.id]);
+
+      useEffect(() => {
+        if (activeTab === 'account' && clientAuthRef.current) {
+          refreshClient();
+          fetchMyPurchases();
+        }
+      }, [activeTab]);
 
       const fetchBookings = async () => {
         if (!isSupabaseConfigured) {
@@ -262,6 +410,124 @@
         }
       };
 
+      const fetchClientById = async (id) => {
+        if (!id) return null;
+        if (!isSupabaseConfigured) return lsRead(CLIENTS_KEY).find(c => c.id === id) || null;
+        const { data, error } = await supabase.from('clients').select('*').eq('id', id).maybeSingle();
+        return error ? null : data;
+      };
+
+      const refreshClient = async () => {
+        const cur = clientAuthRef.current;
+        if (!cur) return null;
+        const fresh = await fetchClientById(cur.id);
+        if (fresh) setClientAuth(fresh);
+        return fresh;
+      };
+
+      const restoreClientSession = async () => {
+        let id = null;
+        try { id = localStorage.getItem(CLIENT_SESSION_KEY); } catch (e) { /* ignore */ }
+        if (!id) return;
+        const c = await fetchClientById(id);
+        if (c && c.password_hash) setClientAuth(c);
+      };
+
+      const fetchMyPurchases = async () => {
+        const cur = clientAuthRef.current;
+        if (!cur) { setMyPurchases([]); return; }
+        if (!isSupabaseConfigured) {
+          setMyPurchases(lsRead(PURCHASES_KEY).filter(p => p.client_id === cur.id).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))));
+          return;
+        }
+        const { data, error } = await supabase
+          .from('subscription_purchases')
+          .select('*')
+          .eq('client_id', cur.id)
+          .order('created_at', { ascending: false });
+        if (!error && data) setMyPurchases(data);
+      };
+
+      const fetchAllPurchases = async () => {
+        if (!isSupabaseConfigured) {
+          setAllPurchases(lsRead(PURCHASES_KEY).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))));
+          return;
+        }
+        const { data, error } = await supabase
+          .from('subscription_purchases')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (!error && data) setAllPurchases(data);
+      };
+
+      // Свіжі записи на конкретні заняття (перевірка місць і дублікатів перед записом)
+      const fetchBookingsForIds = async (ids) => {
+        if (!isSupabaseConfigured) return lsRead(BOOKINGS_KEY).filter(b => ids.includes(b.training_id));
+        const { data, error } = await supabase.from('bookings').select('*').in('training_id', ids);
+        if (error || !data) throw (error || new Error('bookings fetch failed'));
+        return data;
+      };
+
+      const setClientRemaining = async (clientId, value) => {
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('clients').update({ subscription_remaining: value }).eq('id', clientId);
+          if (error) console.error(error);
+          return !error;
+        }
+        const list = lsRead(CLIENTS_KEY);
+        const idx = list.findIndex(c => c.id === clientId);
+        if (idx < 0) return false;
+        list[idx] = { ...list[idx], subscription_remaining: value };
+        lsWrite(CLIENTS_KEY, list);
+        return true;
+      };
+
+      // Нарахування занять: додається до поточного залишку
+      const creditClient = async (clientId, size) => {
+        const c = await fetchClientById(clientId);
+        if (!c) return null;
+        const next = (parseInt(c.subscription_remaining) || 0) + size;
+        const patch = { subscription_total: next, subscription_remaining: next };
+
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('clients').update(patch).eq('id', clientId);
+          if (error) { console.error(error); return null; }
+        } else {
+          const list = lsRead(CLIENTS_KEY);
+          const idx = list.findIndex(x => x.id === clientId);
+          if (idx < 0) return null;
+          list[idx] = { ...list[idx], ...patch };
+          lsWrite(CLIENTS_KEY, list);
+        }
+        return { ...c, ...patch };
+      };
+
+      const updatePurchase = async (id, patch, onlyIfStatus) => {
+        if (isSupabaseConfigured) {
+          let q = supabase.from('subscription_purchases').update(patch).eq('id', id);
+          if (onlyIfStatus) q = q.eq('status', onlyIfStatus);
+          const { data, error } = await q.select();
+          if (error) console.error(error);
+          return !error && !!data && data.length > 0;
+        }
+        const list = lsRead(PURCHASES_KEY);
+        const idx = list.findIndex(x => x.id === id && (!onlyIfStatus || x.status === onlyIfStatus));
+        if (idx < 0) return false;
+        list[idx] = { ...list[idx], ...patch };
+        lsWrite(PURCHASES_KEY, list);
+        return true;
+      };
+
+      const deletePendingPurchase = async (id) => {
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('subscription_purchases').delete().eq('id', id).eq('status', 'pending');
+          if (error) console.error(error);
+          return !error;
+        }
+        lsWrite(PURCHASES_KEY, lsRead(PURCHASES_KEY).filter(x => !(x.id === id && x.status === 'pending')));
+        return true;
+      };
+
       const getBookedCount = (trainingId) => {
         return bookings
           .filter(b => b.training_id === trainingId)
@@ -297,7 +563,12 @@
 
         const maxChartValue = Math.max(10, ...chartData.map(d => d.count));
 
-        return { totalRevenue, totalPersons, totalBookings, chartData, maxChartValue };
+        // Дохід з абонементів рахуємо в момент підтвердження оплати
+        const paidPurchases = allPurchases.filter(p => p.status === 'paid');
+        const subscriptionsRevenue = paidPurchases.reduce((sum, p) => sum + (parseInt(p.price) || 0), 0);
+        totalRevenue += subscriptionsRevenue;
+
+        return { totalRevenue, totalPersons, totalBookings, chartData, maxChartValue, subscriptionsRevenue, subscriptionsSold: paidPurchases.length };
       };
 
       const handleClearHistory = async () => {
@@ -320,8 +591,51 @@
         alert('Історію бази даних успішно очищено!');
       };
 
+      // --- Вибір дат у календарі ---
+      const getSelectedSessions = () => {
+        return selectedIds
+          .map(id => trainings.find(t => t.id === id))
+          .filter(Boolean)
+          .sort((a, b) => a.fullDate - b.fullDate || a.time.localeCompare(b.time));
+      };
+
+      const toggleSession = (id) => {
+        setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+      };
+
+      const toggleDay = (ids, allSelected) => {
+        setSelectedIds(prev => allSelected ? prev.filter(id => !ids.includes(id)) : Array.from(new Set([...prev, ...ids])));
+      };
+
+      const isBookedByMe = (training) => {
+        return !!clientAuth && bookings.some(b => b.training_id === training.id && normalizePhoneKey(b.phone) === clientAuth.phone);
+      };
+
+      const openBookingModal = () => {
+        const rem = clientAuth ? (parseInt(clientAuth.subscription_remaining) || 0) : 0;
+        setUseSubscription(rem > 0);
+        setUseTrial(false);
+        setBookingError('');
+        setContactError(false);
+
+        // Для залогіненого клієнта підставляємо його дані
+        if (clientAuth) {
+          const parts = (clientAuth.name || '').trim().split(/\s+/);
+          setFormData(prev => ({
+            ...prev,
+            name: prev.name || parts[0] || '',
+            lastName: prev.lastName || parts.slice(1).join(' '),
+            phone: formatPhoneKey(clientAuth.phone) // телефон кабінету: за ним працює абонемент
+          }));
+        }
+        setBookingModal({ open: true });
+      };
+
       const handleBooking = async (e) => {
         e.preventDefault();
+        if (bookingBusy) return;
+        setBookingError('');
+
         const phoneClean = formData.phone.trim();
         const instaClean = formData.instagram.trim();
 
@@ -330,69 +644,161 @@
           return;
         }
 
-        const fullName = `${formData.lastName.trim()} ${formData.name.trim()}`;
-        const usingSubscription = !!(useSubscription && clientAuth && clientAuth.subscription_remaining > 0);
-        const bookingType = usingSubscription ? 'subscription' : bookingModal.type;
-        const pricePerPerson = usingSubscription ? 0 : (bookingModal.type === 'trial' ? 150 : 200);
-
-        const newBooking = {
-          id: 'b_' + Date.now(),
-          training_id: bookingModal.training.id,
-          name: fullName,
-          phone: phoneClean,
-          instagram: instaClean,
-          type: bookingType,
-          persons_count: 1,
-          need_reminder: formData.needReminder,
-          reminder_time: formData.needReminder ? formData.reminderTime : null
-        };
-
-        if (isSupabaseConfigured) {
-          await supabase.from('bookings').insert([newBooking]);
-        } else {
-          const updated = [...bookings, newBooking];
-          setBookings(updated);
-          localStorage.setItem('yoga_baryshivka_db_bookings', JSON.stringify(updated));
+        const sessions = getSelectedSessions();
+        if (sessions.length === 0) {
+          setBookingError('Оберіть хоча б одну дату в календарі.');
+          return;
         }
 
-        // Списання заняття з абонементу
-        if (usingSubscription) {
-          const newRemaining = clientAuth.subscription_remaining - 1;
-          if (isSupabaseConfigured) {
-            await supabase.from('clients').update({ subscription_remaining: newRemaining }).eq('id', clientAuth.id);
-          } else {
-            const list = JSON.parse(localStorage.getItem('yoga_baryshivka_db_clients') || '[]');
-            const idx = list.findIndex(c => c.id === clientAuth.id);
-            if (idx >= 0) {
-              list[idx].subscription_remaining = newRemaining;
-              localStorage.setItem('yoga_baryshivka_db_clients', JSON.stringify(list));
-            }
+        setBookingBusy(true);
+        try {
+          // Актуальні дані клієнта: залишок міг змінитись (адміністратор, інша вкладка)
+          let latestClient = null;
+          if (useSubscription && clientAuth) {
+            latestClient = await fetchClientById(clientAuth.id);
+            if (latestClient) setClientAuth(latestClient);
           }
-          setClientAuth({ ...clientAuth, subscription_remaining: newRemaining });
+          const subRemaining = latestClient ? (parseInt(latestClient.subscription_remaining) || 0) : 0;
+          const usingSub = !!(latestClient && subRemaining > 0);
+
+          if (usingSub && normalizePhoneKey(phoneClean) !== latestClient.phone) {
+            setBookingError('Щоб списати заняття з абонемента, вкажіть телефон, на який зареєстровано кабінет.');
+            return;
+          }
+
+          // Свіжі дані по обраних датах: вільні місця та дублікати
+          const fresh = await fetchBookingsForIds(sessions.map(x => x.id));
+          const candidate = { phone: phoneClean, instagram: instaClean };
+          const problems = [];
+          const okSessions = [];
+
+          sessions.forEach(sess => {
+            const onDate = fresh.filter(b => b.training_id === sess.id);
+            const taken = onDate.reduce((sum, b) => sum + (b.persons_count || 1), 0);
+            if (onDate.some(b => isSamePerson(b, candidate))) {
+              problems.push(`${sess.day}, ${sess.date} — ви вже записані`);
+            } else if (taken >= sess.maxCapacity) {
+              problems.push(`${sess.day}, ${sess.date} — місць уже немає`);
+            } else {
+              okSessions.push(sess);
+            }
+          });
+
+          if (problems.length > 0) {
+            fetchBookings();
+            setSelectedIds(okSessions.map(x => x.id));
+            if (okSessions.length === 0) {
+              setBookingModal(null);
+              alert(`Запис не виконано:\n${problems.join('\n')}`);
+            } else {
+              setBookingError(`Ці дати прибрано з вибору:\n${problems.join('\n')}\n\nПеревірте суму та підтвердіть запис ще раз.`);
+            }
+            return;
+          }
+
+          const plan = buildBookingPlan(sessions, { subRemaining, useSub: usingSub, trial: useTrial });
+          const fullName = `${formData.lastName.trim()} ${formData.name.trim()}`;
+          const stamp = Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+
+          const rows = plan.map((item, i) => ({
+            id: `b_${stamp}_${i}`,
+            training_id: item.training.id,
+            name: fullName,
+            phone: phoneClean,
+            instagram: instaClean,
+            type: item.type,
+            persons_count: 1,
+            need_reminder: formData.needReminder,
+            reminder_time: formData.needReminder ? formData.reminderTime : null
+          }));
+
+          if (isSupabaseConfigured) {
+            const { error } = await supabase.from('bookings').insert(rows);
+            if (error) {
+              console.error(error);
+              setBookingError('Не вдалося зберегти запис. Спробуйте ще раз.');
+              return;
+            }
+          } else {
+            const updated = [...bookings, ...rows];
+            setBookings(updated);
+            lsWrite(BOOKINGS_KEY, updated);
+          }
+
+          // Списання занять з абонемента
+          const subUsed = plan.filter(p => p.type === 'subscription').length;
+          let newRemaining = subRemaining;
+          if (subUsed > 0) {
+            newRemaining = Math.max(0, subRemaining - subUsed);
+            const ok = await setClientRemaining(latestClient.id, newRemaining);
+            if (!ok) {
+              sendTelegramNotification(`⚠️ <b>Не вдалося списати з абонемента!</b>\n👤 ${escapeHtml(fullName)} (${escapeHtml(phoneClean)})\nЗаннять до списання: ${subUsed}. Виправте залишок вручну в Адмінці → Клієнти.`);
+            }
+            setClientAuth({ ...latestClient, subscription_remaining: newRemaining });
+          }
+
+          localStorage.setItem('yoga_user_contact', phoneClean || instaClean);
+
+          const total = plan.reduce((sum, p) => sum + p.price, 0);
+          const lines = plan.map(p => {
+            const label = p.type === 'subscription' ? 'абонемент' : (p.type === 'trial' ? `пробне ${TRIAL_PRICE}₴` : `${p.price}₴`);
+            return `• ${p.training.day}, ${p.training.date}, ${p.training.time} (${p.training.groupLabel}) — ${label}`;
+          });
+
+          const messageText = `🧘 <b>НОВИЙ ЗАПИС НА ЙОГУ!</b> (${plan.length} ${pluralLessons(plan.length)})\n\n` +
+            `👤 <b>Клієнт:</b> ${escapeHtml(fullName)}\n\n` +
+            `📅 <b>Заняття:</b>\n${lines.join('\n')}\n\n` +
+            `💰 <b>До сплати:</b> ${total}₴` + (subUsed > 0 ? ` (з абонемента: ${subUsed}, залишок: ${newRemaining})` : '') + `\n\n` +
+            `📞 <b>Телефон:</b> ${escapeHtml(phoneClean) || 'Не вказано'}\n` +
+            `📸 <b>Instagram:</b> ${instaClean ? '@' + escapeHtml(instaClean.replace('@', '')) : 'Не вказано'}\n` +
+            `🔔 <b>Нагадування:</b> ${formData.needReminder ? (formData.reminderTime === '1d' ? 'За 1 день' : 'За 3 години') : 'Ні'}`;
+
+          sendTelegramNotification(messageText);
+
+          setFormData({ lastName: '', name: '', phone: '', instagram: '', needReminder: true, reminderTime: '3h' });
+          setBookingModal(null);
+          setContactError(false);
+          setSelectedIds([]);
+          setUseTrial(false);
+          setUseSubscription(false);
+          fetchBookings();
+
+          alert(`Дякуємо! Ви записані на ${plan.length} ${pluralLessons(plan.length)} 🙏` +
+            (subUsed > 0 ? `\nСписано з абонемента: ${subUsed}. Залишилось: ${newRemaining}.` : '') +
+            (total > 0 ? `\nСума до сплати: ${total}₴.` : ''));
+        } catch (err) {
+          console.error(err);
+          setBookingError('Сталася помилка. Перевірте з\'єднання та спробуйте ще раз.');
+        } finally {
+          setBookingBusy(false);
         }
+      };
 
-        localStorage.setItem('yoga_user_contact', phoneClean || instaClean);
+      // Повернення заняття на абонемент при скасуванні запису, оплаченого з абонемента
+      const refundSubscriptionSession = async (booking) => {
+        const key = normalizePhoneKey(booking.phone);
+        if (!key) return false;
 
-        const typeLabel = usingSubscription
-          ? 'Абонемент (списано заняття)'
-          : (bookingModal.type === 'trial' ? 'Пробне (150₴)' : 'Повторне (200₴)');
+        let client = null;
+        if (isSupabaseConfigured) {
+          const { data } = await supabase.from('clients').select('*').eq('phone', key).maybeSingle();
+          client = data;
+        } else {
+          client = lsRead(CLIENTS_KEY).find(c => c.phone === key) || null;
+        }
+        if (!client) return false;
 
-        const messageText = `🧘 <b>НОВИЙ ЗАПИС НА ЙОГУ!</b>\n\n` +
-          `📅 <b>День:</b> ${bookingModal.training.day} (${bookingModal.training.groupLabel}), ${bookingModal.training.date}\n` +
-          `👤 <b>Клієнт:</b> ${fullName}\n` +
-          `🎟️ <b>Тип:</b> ${typeLabel}\n` +
-          `💰 <b>Сума:</b> ${pricePerPerson}₴\n\n` +
-          `📞 <b>Телефон:</b> ${phoneClean || 'Не вказано'}\n` +
-          `📸 <b>Instagram:</b> ${instaClean ? '@' + instaClean.replace('@', '') : 'Не вказано'}\n` +
-          `🔔 <b>Нагадування:</b> ${formData.needReminder ? (formData.reminderTime === '1d' ? 'За 1 день' : 'За 3 години') : 'Ні'}`;
+        const total = parseInt(client.subscription_total) || 0;
+        const rem = parseInt(client.subscription_remaining) || 0;
+        if (rem >= total) return false;
 
-        sendTelegramNotification(messageText);
+        const ok = await setClientRemaining(client.id, rem + 1);
+        if (!ok) return false;
 
-        setFormData({ lastName: '', name: '', phone: '', instagram: '', needReminder: true, reminderTime: '3h' });
-        setBookingModal(null);
-        setContactError(false);
-        setUseSubscription(false);
-        alert(`Дякуємо! Ви успішно записані 🙏`);
+        const cur = clientAuthRef.current;
+        if (cur && cur.id === client.id) setClientAuth({ ...cur, subscription_remaining: rem + 1 });
+        if (isAdminRef.current) fetchClients();
+        return true;
       };
 
       const handleCancelBooking = async (bookingId) => {
@@ -402,21 +808,36 @@
         const trainingInfo = trainings.find(t => t.id === cancelledBooking?.training_id);
 
         if (isSupabaseConfigured) {
-          await supabase.from('bookings').delete().eq('id', bookingId);
+          const { error } = await supabase.from('bookings').delete().eq('id', bookingId);
+          if (error) {
+            console.error(error);
+            alert('Не вдалося скасувати запис. Спробуйте ще раз.');
+            return;
+          }
+          fetchBookings();
+          if (isAdminRef.current) fetchAllBookings();
         } else {
           const updated = bookings.filter(b => b.id !== bookingId);
           setBookings(updated);
           setAllBookings(allBookings.filter(b => b.id !== bookingId));
-          localStorage.setItem('yoga_baryshivka_db_bookings', JSON.stringify(updated));
+          lsWrite(BOOKINGS_KEY, updated);
+        }
+
+        let refunded = false;
+        if (cancelledBooking && cancelledBooking.type === 'subscription') {
+          refunded = await refundSubscriptionSession(cancelledBooking);
         }
 
         if (cancelledBooking && trainingInfo) {
           const cancelMessage = `❌ <b>СКАСУВАННЯ ЗАПИСУ!</b>\n\n` +
             `📅 <b>День:</b> ${trainingInfo.day}, ${trainingInfo.date}\n` +
-            `👤 <b>Клієнт:</b> ${cancelledBooking.name}\n` +
-            `📞 <b>Контакт:</b> ${cancelledBooking.phone || '@' + cancelledBooking.instagram}`;
+            `👤 <b>Клієнт:</b> ${escapeHtml(cancelledBooking.name)}\n` +
+            `📞 <b>Контакт:</b> ${escapeHtml(cancelledBooking.phone || '@' + cancelledBooking.instagram)}` +
+            (refunded ? `\n🎟️ Заняття повернено на абонемент` : '');
           sendTelegramNotification(cancelMessage);
         }
+
+        if (refunded) alert('Запис скасовано. Заняття повернено на ваш абонемент.');
       };
 
       const handleReschedule = async (targetTrainingId) => {
@@ -426,19 +847,31 @@
         const oldTraining = trainings.find(t => t.id === currentTrainingId);
         const newTraining = trainings.find(t => t.id === targetTrainingId);
 
+        // Не дозволяємо перенести на дату, де ця людина вже записана
+        if (bookings.some(b => b.training_id === targetTrainingId && b.id !== booking.id && isSamePerson(b, booking))) {
+          alert('На цю дату ви вже записані. Оберіть іншу.');
+          return;
+        }
+
         if (isSupabaseConfigured) {
-          await supabase.from('bookings').update({ training_id: targetTrainingId }).eq('id', booking.id);
+          const { error } = await supabase.from('bookings').update({ training_id: targetTrainingId }).eq('id', booking.id);
+          if (error) {
+            console.error(error);
+            alert('Не вдалося перенести запис. Спробуйте ще раз.');
+            return;
+          }
+          fetchBookings();
         } else {
           const updated = bookings.map(b => b.id === booking.id ? { ...b, training_id: targetTrainingId } : b);
           setBookings(updated);
-          localStorage.setItem('yoga_baryshivka_db_bookings', JSON.stringify(updated));
+          lsWrite(BOOKINGS_KEY, updated);
         }
 
         const rescheduleMessage = `🔄 <b>ПЕРЕНОС ЗАПИСУ!</b>\n\n` +
-          `👤 <b>Клієнт:</b> ${booking.name}\n` +
+          `👤 <b>Клієнт:</b> ${escapeHtml(booking.name)}\n` +
           `❌ <b>З дати:</b> ${oldTraining?.day}, ${oldTraining?.date}\n` +
           `✅ <b>На дату:</b> ${newTraining?.day}, ${newTraining?.date}\n` +
-          `📞 <b>Контакт:</b> ${booking.phone || '@' + booking.instagram}`;
+          `📞 <b>Контакт:</b> ${escapeHtml(booking.phone || '@' + booking.instagram)}`;
 
         sendTelegramNotification(rescheduleMessage);
         setRescheduleModal(null);
@@ -600,6 +1033,71 @@
         fetchClients();
       };
 
+      const handleClientLogout = () => {
+        try { localStorage.removeItem(CLIENT_SESSION_KEY); } catch (e) { /* ignore */ }
+        setClientAuth(null);
+        setMyPurchases([]);
+        setSelectedIds([]);
+      };
+
+      // Знайти картку клієнта за телефоном або створити нову (без пароля)
+      const findOrCreateClient = async (phoneKey, name) => {
+        if (isSupabaseConfigured) {
+          const { data: existing } = await supabase.from('clients').select('*').eq('phone', phoneKey).maybeSingle();
+          if (existing) {
+            if (name && name !== existing.name) {
+              await supabase.from('clients').update({ name }).eq('id', existing.id);
+            }
+            return existing;
+          }
+          const row = {
+            id: 'c_' + Date.now(), phone: phoneKey, name: name,
+            password_hash: null, password_salt: null,
+            subscription_total: 0, subscription_remaining: 0
+          };
+          const { data, error } = await supabase.from('clients').insert([row]).select().single();
+          if (error) { console.error(error); return null; }
+          return data;
+        }
+
+        const list = lsRead(CLIENTS_KEY);
+        const idx = list.findIndex(c => c.phone === phoneKey);
+        if (idx >= 0) {
+          if (name) list[idx] = { ...list[idx], name };
+          lsWrite(CLIENTS_KEY, list);
+          return list[idx];
+        }
+        const row = {
+          id: 'c_' + Date.now(), phone: phoneKey, name: name,
+          password_hash: null, password_salt: null,
+          subscription_total: 0, subscription_remaining: 0
+        };
+        list.push(row);
+        lsWrite(CLIENTS_KEY, list);
+        return row;
+      };
+
+      const savePaidPurchase = async (client, plan) => {
+        const row = {
+          id: 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          client_id: client.id,
+          client_name: client.name || '',
+          phone: client.phone,
+          size: plan.size,
+          price: plan.price,
+          status: 'paid',
+          paid_at: new Date().toISOString()
+        };
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('subscription_purchases').insert([row]);
+          if (error) { console.error(error); return false; }
+          return true;
+        }
+        lsWrite(PURCHASES_KEY, [{ ...row, created_at: row.paid_at }, ...lsRead(PURCHASES_KEY)]);
+        return true;
+      };
+
+      // Адмін нараховує абонемент вручну (оплата вже отримана)
       const handleAdminAddClient = async (e) => {
         e.preventDefault();
         // Ключ телефону без коду країни - щоб +380971234567 (адмінка) і 0971234567
@@ -609,48 +1107,115 @@
           alert('Вкажіть телефон клієнта.');
           return;
         }
-        const total = parseInt(newClientForm.subscription_total) || 0;
 
-        if (isSupabaseConfigured) {
-          const { data: existing } = await supabase.from('clients').select('*').eq('phone', phoneKey).maybeSingle();
-          if (existing) {
-            await supabase.from('clients').update({
-              subscription_total: total,
-              subscription_remaining: total,
-              name: newClientForm.name.trim() || existing.name
-            }).eq('id', existing.id);
-          } else {
-            await supabase.from('clients').insert([{
-              id: 'c_' + Date.now(),
-              phone: phoneKey,
-              name: newClientForm.name.trim(),
-              password_hash: null,
-              password_salt: null,
-              subscription_total: total,
-              subscription_remaining: total
-            }]);
-          }
-        } else {
-          const list = JSON.parse(localStorage.getItem('yoga_baryshivka_db_clients') || '[]');
-          const idx = list.findIndex(c => c.phone === phoneKey);
-          if (idx >= 0) {
-            list[idx] = { ...list[idx], subscription_total: total, subscription_remaining: total, name: newClientForm.name.trim() || list[idx].name };
-          } else {
-            list.push({
-              id: 'c_' + Date.now(),
-              phone: phoneKey,
-              name: newClientForm.name.trim(),
-              password_hash: null,
-              password_salt: null,
-              subscription_total: total,
-              subscription_remaining: total
-            });
-          }
-          localStorage.setItem('yoga_baryshivka_db_clients', JSON.stringify(list));
+        const isCustom = newClientForm.plan === 'custom';
+        const plan = SUBSCRIPTION_PLANS.find(p => String(p.size) === newClientForm.plan);
+        const size = isCustom ? (parseInt(newClientForm.custom) || 0) : (plan ? plan.size : 0);
+        if (size <= 0) {
+          alert('Вкажіть кількість занять.');
+          return;
         }
 
-        setNewClientForm({ name: '', phone: '', subscription_total: '' });
-        fetchClients();
+        const client = await findOrCreateClient(phoneKey, newClientForm.name.trim());
+        if (!client) {
+          alert('Не вдалося створити картку клієнта.');
+          return;
+        }
+
+        const credited = await creditClient(client.id, size);
+        if (!credited) {
+          alert('Не вдалося нарахувати заняття. Спробуйте ще раз.');
+          return;
+        }
+
+        let recorded = true;
+        if (!isCustom && plan) recorded = await savePaidPurchase(client, plan);
+
+        setNewClientForm({ name: '', phone: '', plan: newClientForm.plan, custom: '' });
+        await Promise.all([fetchClients(), fetchAllPurchases()]);
+        alert(`Нараховано: ${size} ${pluralLessons(size)}. Залишок клієнта: ${credited.subscription_remaining}.` +
+          (recorded ? '' : '\n⚠️ Запис про оплату не збережено (перевірте таблицю subscription_purchases).'));
+      };
+
+      // Клієнт надсилає запит на купівлю абонемента
+      const handleRequestSubscription = async (plan) => {
+        if (!clientAuth || accountBusy) return;
+        if (myPurchases.some(p => p.status === 'pending')) {
+          alert('У вас уже є запит на абонемент, який очікує підтвердження оплати.');
+          return;
+        }
+        if (!confirm(`Надіслати запит на абонемент: ${plan.size} ${pluralLessons(plan.size)} за ${plan.price}₴?\n\nПісля оплати адміністратор підтвердить абонемент, і заняття з'являться у вашому кабінеті.`)) return;
+
+        setAccountBusy(true);
+        const row = {
+          id: 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          client_id: clientAuth.id,
+          client_name: clientAuth.name || '',
+          phone: clientAuth.phone,
+          size: plan.size,
+          price: plan.price,
+          status: 'pending'
+        };
+
+        let ok = true;
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('subscription_purchases').insert([row]);
+          if (error) { console.error(error); ok = false; }
+        } else {
+          lsWrite(PURCHASES_KEY, [{ ...row, created_at: new Date().toISOString() }, ...lsRead(PURCHASES_KEY)]);
+        }
+        setAccountBusy(false);
+
+        if (!ok) {
+          alert('Не вдалося надіслати запит. Спробуйте ще раз пізніше або зверніться до адміністратора.');
+          return;
+        }
+
+        sendTelegramNotification(`🛒 <b>ЗАПИТ НА АБОНЕМЕНТ</b>\n\n` +
+          `👤 <b>Клієнт:</b> ${escapeHtml(clientAuth.name)}\n` +
+          `📞 <b>Телефон:</b> ${escapeHtml(formatPhoneKey(clientAuth.phone))}\n` +
+          `🎟️ <b>Абонемент:</b> ${plan.size} ${pluralLessons(plan.size)}\n` +
+          `💰 <b>Сума:</b> ${plan.price}₴\n\n` +
+          `Після отримання оплати підтвердіть: Адмінка → Клієнти.`);
+
+        await fetchMyPurchases();
+        alert('Запит надіслано! Оплатіть абонемент адміністратору — після підтвердження заняття з\'являться у вашому кабінеті.');
+      };
+
+      const handleCancelPurchaseRequest = async (purchase) => {
+        if (!confirm('Скасувати запит на абонемент?')) return;
+        await deletePendingPurchase(purchase.id);
+        await fetchMyPurchases();
+      };
+
+      // Адмін підтверджує оплату: абонемент нараховується клієнту
+      const handleConfirmPurchase = async (p) => {
+        if (!confirm(`Підтвердити оплату?\n\n${p.client_name || formatPhoneKey(p.phone)}: ${p.size} ${pluralLessons(p.size)} за ${p.price}₴\n\nЗаняття будуть нараховані клієнту.`)) return;
+
+        // Спочатку "забираємо" запит (лише якщо він ще pending) - захист від подвійного натискання
+        const claimed = await updatePurchase(p.id, { status: 'paid', paid_at: new Date().toISOString() }, 'pending');
+        if (!claimed) {
+          alert('Цей запит уже оброблено або сталася помилка.');
+          await fetchAllPurchases();
+          return;
+        }
+
+        const credited = await creditClient(p.client_id, p.size);
+        if (!credited) {
+          await updatePurchase(p.id, { status: 'pending', paid_at: null });
+          await fetchAllPurchases();
+          alert('Не вдалося нарахувати заняття клієнту. Запит повернено в очікування - спробуйте ще раз.');
+          return;
+        }
+
+        await Promise.all([fetchAllPurchases(), fetchClients()]);
+        alert(`Готово! Клієнту нараховано ${p.size} ${pluralLessons(p.size)}. Залишок: ${credited.subscription_remaining}.`);
+      };
+
+      const handleRejectPurchase = async (p) => {
+        if (!confirm('Відхилити цей запит на абонемент?')) return;
+        await deletePendingPurchase(p.id);
+        await fetchAllPurchases();
       };
 
       // Картка одного запису (використовується і в "Мої записи", і в "Кабінеті")
@@ -666,6 +1231,7 @@
                   {training.groupKey === 'morning' ? '☀️' : '🌙'} {training.day} • {training.date} • {training.groupLabel}
                 </span>
                 <h4 className="font-bold text-stone-900 text-base">{b.name}</h4>
+                {b.type === 'subscription' && <span className="inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-md uppercase bg-emerald-100 text-emerald-900 border border-emerald-300">🎟️ Абонемент</span>}
               </div>
             </div>
 
@@ -691,6 +1257,186 @@
                 ✕ Скасувати
               </button>
             </div>
+          </div>
+        );
+      };
+
+      const pendingPurchases = allPurchases.filter(p => p.status === 'pending');
+
+      // Банер про абонемент над календарем
+      const renderSubscriptionBanner = () => {
+        if (clientAuth) {
+          const rem = parseInt(clientAuth.subscription_remaining) || 0;
+          const tot = parseInt(clientAuth.subscription_total) || 0;
+          return (
+            <button onClick={() => setActiveTab('account')} className="w-full text-left bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider">🎟️ Ваш абонемент</p>
+                {tot > 0 ? (
+                  <p className="text-sm font-bold text-stone-900 mt-0.5">
+                    Залишилось {rem} {pluralLessons(rem)} <span className="font-medium text-stone-500">із {tot}</span>
+                  </p>
+                ) : (
+                  <p className="text-xs text-stone-600 mt-0.5">Активного абонемента немає — придбати можна в кабінеті</p>
+                )}
+              </div>
+              <span className="text-xs font-bold text-emerald-800 whitespace-nowrap">Кабінет ➔</span>
+            </button>
+          );
+        }
+
+        return (
+          <button onClick={() => setActiveTab('account')} className="w-full text-left bg-stone-100/90 border border-stone-300 rounded-2xl p-3.5">
+            <p className="text-[10px] font-bold text-stone-500 uppercase tracking-wider">🎟️ Абонементи</p>
+            <p className="text-xs font-semibold text-stone-800 mt-0.5">
+              {SUBSCRIPTION_PLANS.map(p => `${p.size} ${pluralLessons(p.size)} — ${p.price}₴`).join('  ·  ')}
+            </p>
+            <p className="text-[11px] text-stone-500 mt-0.5">Оформіть у «Кабінеті» — там же видно, скільки занять залишилось.</p>
+          </button>
+        );
+      };
+
+      // Календар на місяць з вибором кількох дат
+      const renderCalendar = () => {
+        const year = calendarMonth.getFullYear();
+        const month = calendarMonth.getMonth();
+        const firstOffset = (new Date(year, month, 1).getDay() + 6) % 7; // тиждень з понеділка
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+        const now = new Date();
+        const todayIso = toIsoDate(now);
+        const canGoPrev = calendarMonth > new Date(now.getFullYear(), now.getMonth(), 1);
+        const canGoNext = calendarMonth < new Date(now.getFullYear(), now.getMonth() + 1, 1);
+
+        const byIso = {};
+        trainings.forEach(t => { (byIso[t.iso] = byIso[t.iso] || []).push(t); });
+
+        const cells = [];
+        for (let i = 0; i < firstOffset; i++) cells.push(<div key={'e' + i}></div>);
+
+        for (let day = 1; day <= daysInMonth; day++) {
+          const iso = toIsoDate(new Date(year, month, day));
+          const sessions = byIso[iso] || [];
+          const isPast = iso < todayIso;
+
+          if (sessions.length === 0) {
+            cells.push(
+              <div key={iso} className={`h-14 flex items-start justify-center pt-1.5 text-xs font-semibold rounded-xl ${isPast ? 'text-stone-300' : 'text-stone-400'} ${iso === todayIso ? 'ring-1 ring-stone-400' : ''}`}>
+                {day}
+              </div>
+            );
+            continue;
+          }
+
+          const info = sessions.map(sess => ({ sess, free: sess.maxCapacity - getBookedCount(sess.id), mine: isBookedByMe(sess) }));
+          const selectable = info.filter(x => x.free > 0 && !x.mine).map(x => x.sess.id);
+          const allSel = selectable.length > 0 && selectable.every(id => selectedIds.includes(id));
+          const first = info[0];
+          const isMorning = first.sess.groupKey === 'morning';
+
+          let cls, label;
+          if (selectable.length === 0) {
+            if (info.every(x => x.mine)) {
+              cls = 'bg-emerald-50 border-emerald-300 text-emerald-800';
+              label = '✓ запис';
+            } else {
+              cls = 'bg-stone-100 border-stone-200 text-stone-400';
+              label = 'повна';
+            }
+          } else if (allSel) {
+            cls = isMorning ? 'bg-amber-500 border-amber-500 text-white shadow-md' : 'bg-indigo-950 border-indigo-950 text-white shadow-md';
+            label = '✓ обрано';
+          } else {
+            cls = isMorning ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100' : 'bg-indigo-50 border-indigo-200 text-indigo-950 hover:bg-indigo-100';
+            label = `${first.free} міс.`;
+          }
+
+          cells.push(
+            <button
+              key={iso}
+              type="button"
+              disabled={selectable.length === 0}
+              onClick={() => toggleDay(selectable, allSel)}
+              className={`h-14 rounded-xl border flex flex-col items-center justify-center transition-all active:scale-95 ${cls} ${iso === todayIso ? 'ring-2 ring-stone-400' : ''} ${selectable.length === 0 ? 'cursor-not-allowed' : ''}`}
+            >
+              <span className="text-sm font-bold leading-none">{day}</span>
+              <span className="text-[9px] font-bold leading-tight mt-1">{first.sess.time}</span>
+              <span className="text-[9px] leading-none opacity-80 mt-0.5">{label}</span>
+            </button>
+          );
+        }
+
+        return (
+          <div className="bg-white border border-stone-300 rounded-2xl p-3.5 shadow-sm">
+            <div className="flex items-center justify-between mb-3">
+              <button
+                type="button"
+                disabled={!canGoPrev}
+                onClick={() => setCalendarMonth(new Date(year, month - 1, 1))}
+                className={`w-9 h-9 rounded-full text-lg font-bold ${canGoPrev ? 'bg-stone-100 hover:bg-stone-200 text-stone-900' : 'text-stone-300 cursor-not-allowed'}`}
+              >‹</button>
+              <h3 className="font-serif-title text-lg font-bold text-stone-900">{MONTH_NAMES[month]} {year}</h3>
+              <button
+                type="button"
+                disabled={!canGoNext}
+                onClick={() => setCalendarMonth(new Date(year, month + 1, 1))}
+                className={`w-9 h-9 rounded-full text-lg font-bold ${canGoNext ? 'bg-stone-100 hover:bg-stone-200 text-stone-900' : 'text-stone-300 cursor-not-allowed'}`}
+              >›</button>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5 mb-1.5">
+              {['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд'].map(d => (
+                <div key={d} className="text-center text-[10px] font-bold text-stone-400 uppercase">{d}</div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5">{cells}</div>
+
+            <div className="flex flex-wrap justify-center gap-2 mt-3 text-[10px] font-extrabold uppercase tracking-wider">
+              <span className="px-2.5 py-1 rounded-full bg-indigo-950 text-white">🌙 Вечірні · {groupTime('evening')}</span>
+              <span className="px-2.5 py-1 rounded-full bg-amber-500 text-white">☀️ Ранкові · {groupTime('morning')}</span>
+            </div>
+            <p className="text-center text-[10px] text-stone-400 mt-2">Натискайте на дати, щоб обрати одне або кілька занять</p>
+          </div>
+        );
+      };
+
+      // Панель з обраними датами та кнопкою запису
+      const renderSelectionPanel = () => {
+        const sessions = getSelectedSessions();
+        if (sessions.length === 0) {
+          return <p className="text-center text-xs text-stone-500 italic py-2">Оберіть дати в календарі, щоб записатися</p>;
+        }
+
+        const rem = clientAuth ? (parseInt(clientAuth.subscription_remaining) || 0) : 0;
+        const willUse = Math.min(rem, sessions.length);
+
+        return (
+          <div className="sticky bottom-3 z-20 bg-white border-2 border-stone-800 rounded-2xl p-3.5 shadow-xl">
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-xs font-extrabold text-stone-900 uppercase tracking-wider">Обрано: {sessions.length}</p>
+              <button type="button" onClick={() => setSelectedIds([])} className="text-[11px] text-stone-500 underline">Очистити</button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto mb-2.5">
+              {sessions.map(sess => (
+                <span key={sess.id} className={`inline-flex items-center gap-1 text-[11px] font-bold text-white pl-2.5 pr-1.5 py-1 rounded-full ${sess.groupKey === 'morning' ? 'bg-amber-500' : 'bg-indigo-950'}`}>
+                  {DAY_SHORT[sess.fullDate.getDay()]}, {sess.date} · {sess.time}
+                  <button type="button" onClick={() => toggleSession(sess.id)} className="w-4 h-4 rounded-full bg-white/25 hover:bg-white/40 text-[10px] leading-none">✕</button>
+                </span>
+              ))}
+            </div>
+
+            {willUse > 0 && (
+              <p className="text-[11px] font-semibold text-emerald-800 mb-2">🎟️ З абонемента буде списано: {willUse} (залишок: {rem})</p>
+            )}
+
+            <button
+              type="button"
+              onClick={openBookingModal}
+              className="w-full py-3.5 rounded-xl font-bold text-xs uppercase tracking-widest text-white bg-stone-900 hover:bg-stone-950 active:scale-[0.99] shadow-lg shadow-stone-900/30"
+            >
+              Записатися на {sessions.length} {pluralLessons(sessions.length)}
+            </button>
           </div>
         );
       };
@@ -774,93 +1520,11 @@
                 <div className="space-y-4">
                   <h2 className="text-center font-serif-title text-2xl font-bold text-stone-900 mb-2">Розклад та Запис</h2>
 
-                  {/* ЛЕГЕНДА КОЛЬОРІВ: вечір / ранок */}
-                  <div className="flex justify-center gap-2 text-[10px] font-extrabold uppercase tracking-wider">
-                    <span className="px-3 py-1.5 rounded-full bg-indigo-950 text-white">🌙 Вечірні</span>
-                    <span className="px-3 py-1.5 rounded-full bg-amber-500 text-white">☀️ Ранкові</span>
-                  </div>
+                  {renderSubscriptionBanner()}
 
-                  {trainings.map(t => {
-                    const bookedCount = getBookedCount(t.id);
-                    const freeSlots = t.maxCapacity - bookedCount;
-                    const isFull = freeSlots <= 0;
-                    const fillPercentage = Math.min(100, (bookedCount / t.maxCapacity) * 100);
-                    const isMorning = t.groupKey === 'morning';
+                  {renderCalendar()}
 
-                    return (
-                      <div key={t.id} className={`bg-white border-2 rounded-2xl p-5 shadow-sm relative overflow-hidden ${isMorning ? 'border-amber-300' : 'border-indigo-950/20'}`}>
-                        <div className={`absolute left-0 top-0 bottom-0 w-1.5 ${isMorning ? 'bg-amber-500' : 'bg-indigo-950'}`}></div>
-
-                        <div className="flex justify-between items-center mb-1">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="font-serif-title text-2xl font-bold text-stone-900">{t.day}</h3>
-                              <span className={`text-[9px] font-bold text-white px-2 py-0.5 rounded-full uppercase tracking-wide ${isMorning ? 'bg-amber-500' : 'bg-indigo-950'}`}>
-                                {isMorning ? '☀️ ' : '🌙 '}{t.groupLabel}
-                              </span>
-                            </div>
-                            <p className="text-[11px] font-bold text-stone-400 uppercase tracking-wider mt-0.5">{t.date}</p>
-                          </div>
-                          <div className="text-right">
-                            <span className={`text-2xl font-bold ${isMorning ? 'text-amber-600' : 'text-indigo-950'}`}>{t.time}</span>
-                          </div>
-                        </div>
-
-                        {/* НАОЧНИЙ ПРОГРЕС-БАР МІСЦЬ */}
-                        <div className="mt-4 mb-5 bg-stone-50 p-3 rounded-xl border border-stone-200">
-                          <div className="flex justify-between items-center text-xs mb-2 font-bold">
-                            <span className="text-stone-600 uppercase tracking-wide text-[10px]">Заповненість:</span>
-                            <span className={isFull ? "text-red-600" : (freeSlots <= 3 ? "text-amber-600" : "text-stone-900")}>
-                              {isFull ? 'Група заповнена' : `Вільних місць: ${freeSlots} з ${t.maxCapacity}`}
-                            </span>
-                          </div>
-
-                          <div className="w-full bg-stone-200 rounded-full h-2 overflow-hidden flex">
-                            <div
-                              className={`h-full rounded-full transition-all duration-500 ${isFull ? 'bg-red-500' : (freeSlots <= 3 ? 'bg-amber-500' : (isMorning ? 'bg-amber-500' : 'bg-indigo-950'))}`}
-                              style={{ width: `${fillPercentage}%` }}
-                            ></div>
-                          </div>
-
-                          {freeSlots > 0 && freeSlots <= 3 && (
-                            <p className="text-[10px] font-bold text-amber-600 mt-2 text-center animate-pulse">🔥 Залишилося мало місць, встигніть записатися!</p>
-                          )}
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 mt-2">
-                          <button
-                            disabled={isFull}
-                            onClick={() => {
-                              setUseSubscription(!!(clientAuth && clientAuth.subscription_remaining > 0));
-                              setBookingModal({ training: t, type: 'trial' });
-                            }}
-                            className={`py-3 px-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all text-center ${
-                              isFull
-                                ? 'bg-stone-100 text-stone-400 border border-stone-200 cursor-not-allowed'
-                                : 'bg-amber-100 text-amber-950 border border-amber-300 hover:bg-amber-200 active:scale-[0.98]'
-                            }`}
-                          >
-                            Пробне (150₴)
-                          </button>
-
-                          <button
-                            disabled={isFull}
-                            onClick={() => {
-                              setUseSubscription(!!(clientAuth && clientAuth.subscription_remaining > 0));
-                              setBookingModal({ training: t, type: 'regular' });
-                            }}
-                            className={`py-3 px-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all text-center shadow-sm text-white active:scale-[0.98] ${
-                              isFull
-                                ? 'bg-stone-100 text-stone-400 border border-stone-200 cursor-not-allowed'
-                                : (isMorning ? 'bg-amber-500 hover:bg-amber-600' : 'bg-indigo-950 hover:bg-indigo-900')
-                            }`}
-                          >
-                            Повторне (200₴)
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {renderSelectionPanel()}
                 </div>
 
                 <div className="text-center text-xs text-stone-600 mt-8 pt-6 border-t border-stone-300">
@@ -976,40 +1640,140 @@
                       </form>
                     )}
 
-                    <p className="text-[10px] text-stone-400 text-center mt-4 leading-relaxed">
+                    <div className="mt-4 pt-3 border-t border-stone-200 text-center">
+                      <p className="text-[11px] font-bold text-stone-700">🎟️ Абонементи в кабінеті</p>
+                      <p className="text-[11px] text-stone-600 mt-0.5">
+                        {SUBSCRIPTION_PLANS.map(p => `${p.size} ${pluralLessons(p.size)} — ${p.price}₴`).join('  ·  ')}
+                      </p>
+                      <p className="text-[10px] text-stone-400 mt-1 leading-relaxed">
+                        Після реєстрації ви бачите, скільки занять залишилось, і можете купити абонемент.
+                      </p>
+                    </div>
+                    <p className="text-[10px] text-stone-400 text-center mt-3 leading-relaxed">
                       Реєстрація не обов'язкова — записатись на заняття можна і без акаунту, у вкладці «Розклад».
                     </p>
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    <div className="bg-stone-900 text-white p-5 rounded-2xl shadow-md">
-                      <p className="text-xs font-bold text-stone-400 uppercase tracking-wider mb-1">Вітаємо,</p>
-                      <p className="text-xl font-serif-title font-bold mb-3">{clientAuth.name}</p>
-                      <div className="w-full h-px bg-stone-700 mb-3"></div>
-                      <p className="text-xs font-bold text-stone-400 uppercase tracking-wider mb-1">Абонемент</p>
-                      {clientAuth.subscription_total > 0 ? (
-                        <p className="text-2xl font-serif-title">
-                          {clientAuth.subscription_remaining} <span className="text-sm text-stone-400">із {clientAuth.subscription_total} занять</span>
-                        </p>
-                      ) : (
-                        <p className="text-sm text-stone-400">Абонемент не активований. Зверніться до адміністратора.</p>
-                      )}
-                    </div>
-
-                    <button
-                      onClick={() => setClientAuth(null)}
-                      className="w-full py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl border border-stone-300"
-                    >
-                      Вийти з акаунту
-                    </button>
-
-                    <h3 className="font-serif-title text-lg font-bold text-stone-900 mt-4">Ваші записи:</h3>
                     {(() => {
+                      const rem = parseInt(clientAuth.subscription_remaining) || 0;
+                      const tot = parseInt(clientAuth.subscription_total) || 0;
+                      const pending = myPurchases.find(p => p.status === 'pending');
+                      const paid = myPurchases.filter(p => p.status === 'paid');
                       const myBookings = bookings.filter(b => normalizePhoneKey(b.phone) === clientAuth.phone);
-                      if (myBookings.length === 0) {
-                        return <p className="text-xs text-stone-500 text-center py-6 italic">У вас поки немає активних записів.</p>;
-                      }
-                      return <div className="space-y-3">{myBookings.map(renderBookingCard)}</div>;
+
+                      return (
+                        <>
+                          <div className="bg-stone-900 text-white p-5 rounded-2xl shadow-md">
+                            <div className="flex justify-between items-start">
+                              <div>
+                                <p className="text-xs font-bold text-stone-400 uppercase tracking-wider mb-1">Вітаємо,</p>
+                                <p className="text-xl font-serif-title font-bold">{clientAuth.name}</p>
+                                <p className="text-[11px] text-stone-400 mt-0.5">{formatPhoneKey(clientAuth.phone)}</p>
+                              </div>
+                              <button
+                                onClick={async () => { await refreshClient(); await fetchMyPurchases(); }}
+                                className="text-[11px] font-bold text-stone-300 underline"
+                              >
+                                Оновити
+                              </button>
+                            </div>
+
+                            <div className="w-full h-px bg-stone-700 my-3"></div>
+                            <p className="text-xs font-bold text-stone-400 uppercase tracking-wider mb-2">Абонемент</p>
+
+                            {tot > 0 ? (
+                              <>
+                                <p className="font-serif-title leading-none">
+                                  <span className="text-5xl">{rem}</span>{' '}
+                                  <span className="text-sm text-stone-400">із {tot} {pluralLessons(tot)} залишилось</span>
+                                </p>
+                                <div className="mt-3"><SubscriptionMeter total={tot} remaining={rem} dark /></div>
+                                {rem === 0 && <p className="text-xs font-semibold text-amber-300 mt-3">Заняття закінчились — оформіть новий абонемент нижче.</p>}
+                                {rem > 0 && rem <= 2 && <p className="text-xs font-semibold text-amber-300 mt-3">Абонемент скоро закінчиться — можна поновити нижче.</p>}
+                              </>
+                            ) : (
+                              <p className="text-sm text-stone-400">Активного абонемента немає. Оформіть його нижче.</p>
+                            )}
+                          </div>
+
+                          {pending && (
+                            <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4">
+                              <p className="text-xs font-extrabold text-amber-900 uppercase tracking-wider mb-1">⏳ Очікує підтвердження оплати</p>
+                              <p className="text-sm font-bold text-stone-900">Абонемент: {pending.size} {pluralLessons(pending.size)} · {pending.price}₴</p>
+                              <p className="text-xs text-stone-600 mt-1 leading-relaxed">
+                                Оплатіть абонемент адміністратору. Щойно оплату підтвердять, заняття з'являться тут автоматично.
+                              </p>
+                              <button onClick={() => handleCancelPurchaseRequest(pending)} className="mt-3 text-xs font-bold text-red-700 underline">
+                                Скасувати запит
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="bg-white border border-stone-300 rounded-2xl p-4 shadow-sm">
+                            <h3 className="font-serif-title text-lg font-bold text-stone-900 mb-4">Придбати абонемент</h3>
+                            <div className="grid grid-cols-2 gap-3">
+                              {SUBSCRIPTION_PLANS.map((plan, idx) => {
+                                const best = idx === SUBSCRIPTION_PLANS.length - 1;
+                                const perLesson = Math.round(plan.price / plan.size);
+                                const saving = plan.size * REGULAR_PRICE - plan.price;
+                                return (
+                                  <div key={plan.size} className={`relative rounded-xl border-2 p-3 text-center ${best ? 'border-amber-400 bg-amber-50' : 'border-stone-200 bg-stone-50'}`}>
+                                    {best && (
+                                      <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 text-[9px] font-extrabold uppercase bg-amber-500 text-white px-2 py-0.5 rounded-full whitespace-nowrap">Вигідніше</span>
+                                    )}
+                                    <p className="font-serif-title text-3xl font-bold text-stone-900 leading-none mt-1">{plan.size}</p>
+                                    <p className="text-[11px] font-bold text-stone-500 uppercase">{pluralLessons(plan.size)}</p>
+                                    <p className="text-lg font-bold text-stone-900 mt-2">{plan.price}₴</p>
+                                    <p className="text-[10px] text-stone-500">≈ {perLesson}₴ за заняття</p>
+                                    {saving > 0 && <p className="text-[10px] font-bold text-emerald-700">економія {saving}₴</p>}
+                                    <button
+                                      disabled={!!pending || accountBusy}
+                                      onClick={() => handleRequestSubscription(plan)}
+                                      className={`mt-2.5 w-full py-2 rounded-lg text-xs font-bold uppercase tracking-wider ${
+                                        pending || accountBusy ? 'bg-stone-200 text-stone-400 cursor-not-allowed' : 'bg-stone-900 text-white hover:bg-stone-950'
+                                      }`}
+                                    >
+                                      Придбати
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <p className="text-[10px] text-stone-400 mt-3 leading-relaxed">
+                              Адміністратор отримає запит і підтвердить абонемент після оплати.
+                            </p>
+                          </div>
+
+                          <h3 className="font-serif-title text-lg font-bold text-stone-900 mt-4">Ваші записи:</h3>
+                          {myBookings.length === 0 ? (
+                            <p className="text-xs text-stone-500 text-center py-6 italic">У вас поки немає активних записів.</p>
+                          ) : (
+                            <div className="space-y-3">{myBookings.map(renderBookingCard)}</div>
+                          )}
+
+                          {paid.length > 0 && (
+                            <div className="bg-white border border-stone-300 rounded-2xl p-4 shadow-sm">
+                              <h3 className="font-bold text-sm text-stone-900 mb-2">Історія абонементів</h3>
+                              <div className="space-y-1.5">
+                                {paid.map(p => (
+                                  <div key={p.id} className="flex justify-between text-xs text-stone-700">
+                                    <span>{p.paid_at ? new Date(p.paid_at).toLocaleDateString('uk-UA') : ''}</span>
+                                    <span className="font-bold">{p.size} {pluralLessons(p.size)} · {p.price}₴</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <button
+                            onClick={handleClientLogout}
+                            className="w-full py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl border border-stone-300"
+                          >
+                            Вийти з акаунту
+                          </button>
+                        </>
+                      );
                     })()}
                   </div>
                 )}
@@ -1068,6 +1832,9 @@
                         className={`flex-1 text-xs font-bold py-2 rounded-lg transition-all ${adminTab === 'clients' ? 'bg-white shadow-sm text-stone-900' : 'text-stone-500 hover:text-stone-700'}`}
                       >
                         Клієнти
+                        {pendingPurchases.length > 0 && (
+                          <span className="ml-1.5 inline-block min-w-[18px] px-1 text-[10px] font-extrabold leading-[18px] text-white bg-red-600 rounded-full">{pendingPurchases.length}</span>
+                        )}
                       </button>
                       <button
                         onClick={() => setAdminTab('analytics')}
@@ -1078,13 +1845,18 @@
                     </div>
 
                     {/* Вкладка ГРУПИ */}
-                    {adminTab === 'groups' && trainings.map(t => {
+                    {adminTab === 'groups' && trainings.map((t, tIdx) => {
                       const groupBookings = bookings.filter(b => b.training_id === t.id);
                       const bookedCount = getBookedCount(t.id);
+                      // Найближчі 3 заняття розгорнуті, решта згорнуті
+                      const isOpen = adminExpanded[t.id] !== undefined ? adminExpanded[t.id] : tIdx < 3;
 
                       return (
                         <div key={t.id} className="bg-white border border-stone-300 rounded-2xl p-4 shadow-sm">
-                          <div className="flex justify-between items-center mb-3 pb-2 border-b border-stone-200">
+                          <div
+                            onClick={() => setAdminExpanded(prev => ({ ...prev, [t.id]: !isOpen }))}
+                            className={`flex justify-between items-center cursor-pointer ${isOpen ? 'mb-3 pb-2 border-b border-stone-200' : ''}`}
+                          >
                             <div>
                               <h3 className="font-bold text-stone-900">
                                 {t.day} ({t.time})
@@ -1095,9 +1867,10 @@
                               <p className="text-[11px] font-bold text-stone-500 uppercase">{t.date}</p>
                               <p className="text-xs font-medium text-amber-900 mt-1">Зайнято місць: {bookedCount} з {t.maxCapacity}</p>
                             </div>
+                            <span className="text-stone-400 text-lg">{isOpen ? '▾' : '▸'}</span>
                           </div>
 
-                          {groupBookings.length === 0 ? (
+                          {!isOpen ? null : groupBookings.length === 0 ? (
                             <p className="text-xs text-stone-400 py-2 text-center italic">Записів ще немає</p>
                           ) : (
                             <div className="space-y-2">
@@ -1141,9 +1914,40 @@
                     {/* Вкладка КЛІЄНТИ / АБОНЕМЕНТИ */}
                     {adminTab === 'clients' && (
                       <div className="space-y-3">
+                        {pendingPurchases.length > 0 && (
+                          <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 shadow-sm space-y-2.5">
+                            <h3 className="font-bold text-sm text-amber-950">🛒 Запити на абонемент ({pendingPurchases.length})</h3>
+                            {pendingPurchases.map(p => (
+                              <div key={p.id} className="bg-white border border-amber-200 rounded-xl p-3">
+                                <p className="font-bold text-sm text-stone-900">{p.client_name || '(без імені)'}</p>
+                                <p className="text-xs text-stone-600">
+                                  📞 {formatPhoneKey(p.phone)}{p.created_at ? ` · ${new Date(p.created_at).toLocaleDateString('uk-UA')}` : ''}
+                                </p>
+                                <p className="text-xs font-bold text-amber-900 mt-1">{p.size} {pluralLessons(p.size)} · {p.price}₴</p>
+                                <div className="flex gap-2 mt-2.5">
+                                  <button
+                                    onClick={() => handleConfirmPurchase(p)}
+                                    className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg"
+                                  >
+                                    ✓ Оплату отримано
+                                  </button>
+                                  <button
+                                    onClick={() => handleRejectPurchase(p)}
+                                    className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold rounded-lg"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
                         <div className="bg-white border border-stone-300 rounded-2xl p-4 shadow-sm">
-                          <h3 className="font-bold text-sm text-stone-900 mb-3">Додати клієнта / оформити абонемент</h3>
-                          <p className="text-[10px] text-stone-500 mb-3">Якщо клієнт з таким телефоном ще не реєструвався — картку буде створено. Коли він потім зареєструється сам (навіть без коду країни +38), абонемент вже буде на місці.</p>
+                          <h3 className="font-bold text-sm text-stone-900 mb-3">Нарахувати абонемент клієнту</h3>
+                          <p className="text-[10px] text-stone-500 mb-3 leading-relaxed">
+                            Заняття додаються до поточного залишку клієнта. Якщо клієнт з таким телефоном ще не реєструвався — картку буде створено, і коли він зареєструється сам (навіть без коду країни +38), абонемент вже буде на місці. Стандартні абонементи враховуються в доході.
+                          </p>
                           <form onSubmit={handleAdminAddClient} className="space-y-2">
                             <input
                               placeholder="Ім'я клієнта"
@@ -1158,15 +1962,27 @@
                               onChange={(e) => setNewClientForm({ ...newClientForm, phone: e.target.value })}
                               className="w-full bg-stone-50 border-2 border-stone-200 rounded-xl px-3 py-2.5 text-sm font-semibold focus:outline-none focus:border-stone-800"
                             />
-                            <input
-                              type="number" min="0"
-                              placeholder="Кількість занять в абонементі"
-                              value={newClientForm.subscription_total}
-                              onChange={(e) => setNewClientForm({ ...newClientForm, subscription_total: e.target.value })}
+                            <select
+                              value={newClientForm.plan}
+                              onChange={(e) => setNewClientForm({ ...newClientForm, plan: e.target.value })}
                               className="w-full bg-stone-50 border-2 border-stone-200 rounded-xl px-3 py-2.5 text-sm font-semibold focus:outline-none focus:border-stone-800"
-                            />
+                            >
+                              {SUBSCRIPTION_PLANS.map(p => (
+                                <option key={p.size} value={String(p.size)}>{p.size} {pluralLessons(p.size)} — {p.price}₴</option>
+                              ))}
+                              <option value="custom">Інша кількість (без обліку в доході)</option>
+                            </select>
+                            {newClientForm.plan === 'custom' && (
+                              <input
+                                type="number" min="1"
+                                placeholder="Кількість занять"
+                                value={newClientForm.custom}
+                                onChange={(e) => setNewClientForm({ ...newClientForm, custom: e.target.value })}
+                                className="w-full bg-stone-50 border-2 border-stone-200 rounded-xl px-3 py-2.5 text-sm font-semibold focus:outline-none focus:border-stone-800"
+                              />
+                            )}
                             <button type="submit" className="w-full py-2.5 bg-stone-900 text-white font-bold text-xs uppercase tracking-wider rounded-xl hover:bg-stone-950">
-                              Зберегти
+                              Нарахувати
                             </button>
                           </form>
                         </div>
@@ -1176,7 +1992,7 @@
                         ) : clients.map(c => (
                           <div key={c.id} className="bg-white border border-stone-300 rounded-2xl p-4 shadow-sm">
                             <p className="font-bold text-sm text-stone-900">{c.name || '(без імені)'}</p>
-                            <p className="text-xs text-stone-500 mb-3">{c.phone} {!c.password_hash && <span className="italic">· ще не реєструвався</span>}</p>
+                            <p className="text-xs text-stone-500 mb-3">{formatPhoneKey(c.phone)} {!c.password_hash && <span className="italic">· ще не реєструвався</span>}</p>
                             <div className="flex items-center gap-2">
                               <div>
                                 <label className="block text-[9px] font-bold text-stone-400 uppercase mb-0.5">Залишилось</label>
@@ -1211,7 +2027,7 @@
 
                     {/* Вкладка АНАЛІТИКА */}
                     {adminTab === 'analytics' && (() => {
-                      const { totalRevenue, totalPersons, totalBookings, chartData, maxChartValue } = getAnalytics();
+                      const { totalRevenue, totalPersons, totalBookings, chartData, maxChartValue, subscriptionsRevenue, subscriptionsSold } = getAnalytics();
 
                       return (
                         <div className="space-y-4">
@@ -1229,6 +2045,14 @@
                             <div className="bg-white border border-stone-300 p-4 rounded-2xl shadow-sm">
                               <p className="text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">Всього заявок</p>
                               <p className="text-xl font-bold text-stone-900">{totalBookings}</p>
+                            </div>
+                            <div className="bg-white border border-stone-300 p-4 rounded-2xl shadow-sm">
+                              <p className="text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">Продано абонементів</p>
+                              <p className="text-xl font-bold text-stone-900">{subscriptionsSold}</p>
+                            </div>
+                            <div className="bg-white border border-stone-300 p-4 rounded-2xl shadow-sm">
+                              <p className="text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">Дохід з абонементів</p>
+                              <p className="text-xl font-bold text-stone-900">{subscriptionsRevenue} ₴</p>
                             </div>
                           </div>
 
@@ -1317,7 +2141,7 @@
                   <button onClick={() => setRescheduleModal(null)} className="text-stone-400 font-bold">✕</button>
                 </div>
 
-                <div className="space-y-2.5 my-4">
+                <div className="space-y-2.5 my-4 max-h-[50vh] overflow-y-auto pr-1">
                   {trainings.map(t => {
                     const freeSlots = t.maxCapacity - getBookedCount(t.id);
                     const isCurrent = t.id === rescheduleModal.currentTrainingId;
@@ -1364,28 +2188,48 @@
           )}
 
           {bookingModal && (() => {
-            const usingSubscription = !!(useSubscription && clientAuth && clientAuth.subscription_remaining > 0);
-            const pricePerPerson = usingSubscription ? 0 : (bookingModal.type === 'trial' ? 150 : 200);
+            const sessions = getSelectedSessions();
+            const subRemaining = clientAuth ? (parseInt(clientAuth.subscription_remaining) || 0) : 0;
+            const usingSub = !!(useSubscription && clientAuth && subRemaining > 0);
+            const plan = buildBookingPlan(sessions, { subRemaining, useSub: usingSub, trial: useTrial });
+            const total = plan.reduce((sum, p) => sum + p.price, 0);
+            const paidCount = plan.filter(p => p.type !== 'subscription').length;
+            const subUsed = plan.length - paidCount;
+
+            const closeModal = () => { setBookingModal(null); setContactError(false); setBookingError(''); };
 
             return (
               <div className="fixed inset-0 bg-stone-950/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
                 <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-6 shadow-2xl border border-stone-300 max-h-[90vh] overflow-y-auto">
 
-                  <div className="flex justify-between items-start mb-5 pb-3 border-b border-stone-200">
+                  <div className="flex justify-between items-start mb-4 pb-3 border-b border-stone-200">
                     <div>
                       <h3 className="font-serif-title text-2xl font-bold text-stone-900">
-                        {bookingModal.type === 'trial' ? 'Пробне заняття' : 'Запис на йогу'}
+                        Запис на {plan.length} {pluralLessons(plan.length)}
                       </h3>
-                      <p className="text-xs font-bold text-stone-500 uppercase tracking-wider mt-1">
-                        {bookingModal.training.day} ({bookingModal.training.groupLabel}) • {bookingModal.training.date}
-                      </p>
+                      <p className="text-xs font-bold text-stone-500 uppercase tracking-wider mt-1">Перевірте дати та вкажіть дані</p>
                     </div>
                     <button
-                      onClick={() => { setBookingModal(null); setContactError(false); setUseSubscription(false); }}
+                      onClick={closeModal}
                       className="text-stone-500 hover:text-stone-900 bg-stone-100 rounded-full w-8 h-8 flex items-center justify-center text-sm font-bold"
                     >
                       ✕
                     </button>
+                  </div>
+
+                  {/* Обрані заняття і вартість кожного */}
+                  <div className="bg-stone-50 border border-stone-200 rounded-2xl p-3 mb-4 space-y-1.5 max-h-40 overflow-y-auto">
+                    {plan.map(item => (
+                      <div key={item.training.id} className="flex items-center justify-between text-xs">
+                        <span className="flex items-center gap-1.5 font-bold text-stone-800">
+                          <span className={`w-2 h-2 rounded-full ${item.training.groupKey === 'morning' ? 'bg-amber-500' : 'bg-indigo-950'}`}></span>
+                          {DAY_SHORT[item.training.fullDate.getDay()]}, {item.training.date} · {item.training.time}
+                        </span>
+                        <span className={`font-bold ${item.type === 'subscription' ? 'text-emerald-700' : 'text-stone-900'}`}>
+                          {item.type === 'subscription' ? 'абонемент' : `${item.price}₴`}
+                        </span>
+                      </div>
+                    ))}
                   </div>
 
                   <form onSubmit={handleBooking} className="space-y-4">
@@ -1460,7 +2304,8 @@
                       )}
                     </div>
 
-                    {clientAuth && clientAuth.subscription_remaining > 0 && (
+                    {/* Абонемент */}
+                    {clientAuth && subRemaining > 0 ? (
                       <label className="flex items-center gap-3 p-3.5 bg-emerald-50 border-2 border-emerald-200 rounded-xl cursor-pointer">
                         <input
                           type="checkbox"
@@ -1469,7 +2314,34 @@
                           className="w-5 h-5 accent-emerald-700 rounded cursor-pointer"
                         />
                         <span className="text-xs font-bold text-emerald-900">
-                          Списати заняття з абонементу (залишилось {clientAuth.subscription_remaining})
+                          Списати з абонемента (залишилось {subRemaining}{usingSub ? `, буде списано ${subUsed}` : ''})
+                        </span>
+                      </label>
+                    ) : (!clientAuth && (
+                      <div className="bg-stone-100 border border-stone-300 rounded-xl p-3 text-center">
+                        <p className="text-[11px] text-stone-600">Є абонемент? Увійдіть у кабінет, щоб списувати з нього заняття.</p>
+                        <button
+                          type="button"
+                          onClick={() => { setBookingModal(null); setActiveTab('account'); }}
+                          className="mt-1 text-xs font-bold text-stone-900 underline"
+                        >
+                          Перейти в кабінет
+                        </button>
+                      </div>
+                    ))}
+
+                    {/* Пробне заняття */}
+                    {paidCount > 0 && (
+                      <label className="flex items-center gap-3 p-3.5 bg-amber-50 border-2 border-amber-200 rounded-xl cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={useTrial}
+                          onChange={(e) => setUseTrial(e.target.checked)}
+                          className="w-5 h-5 accent-amber-900 rounded cursor-pointer"
+                        />
+                        <span className="text-xs font-bold text-amber-950">
+                          Це моє перше (пробне) заняття — {TRIAL_PRICE}₴ замість {REGULAR_PRICE}₴{' '}
+                          <span className="font-medium text-amber-800">(для першої платної дати)</span>
                         </span>
                       </label>
                     )}
@@ -1511,14 +2383,22 @@
                       )}
                     </div>
 
-                    <div className="pt-2">
+                    {bookingError && (
+                      <p className="text-xs font-bold text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 whitespace-pre-line">{bookingError}</p>
+                    )}
+
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Разом до сплати</span>
+                      <span className="text-2xl font-serif-title font-bold text-stone-900">{total}₴</span>
+                    </div>
+
+                    <div className="pt-1">
                       <button
                         type="submit"
-                        className="w-full py-4 rounded-xl font-bold text-xs uppercase tracking-widest text-white bg-stone-900 hover:bg-stone-950 active:scale-[0.99] shadow-lg shadow-stone-900/30 transition-all"
+                        disabled={bookingBusy}
+                        className={`w-full py-4 rounded-xl font-bold text-xs uppercase tracking-widest text-white shadow-lg shadow-stone-900/30 transition-all ${bookingBusy ? 'bg-stone-400 cursor-wait' : 'bg-stone-900 hover:bg-stone-950 active:scale-[0.99]'}`}
                       >
-                        {usingSubscription
-                          ? `Підтвердити запис (з абонементу)`
-                          : `Підтвердити ${bookingModal.type === 'trial' ? 'пробне' : 'запис'} (${pricePerPerson}₴)`}
+                        {bookingBusy ? 'Зачекайте…' : `Підтвердити запис (${plan.length} ${pluralLessons(plan.length)})`}
                       </button>
                     </div>
                   </form>
@@ -1526,7 +2406,6 @@
               </div>
             );
           })()}
-
         </div>
       );
     }
